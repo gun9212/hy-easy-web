@@ -1,0 +1,86 @@
+/*
+ * HY-Easy brand on top of Astryx's neutral theme, in light and dark: the bridge from Astryx's variable names to the
+ * app's tokens (src/app/tokens/). A theme is only CSS custom properties, so they are re-pointed here inside the same
+ * layer and scope as the neutral theme; later rules in a layer win at equal specificity.
+ * Astryx's --color-accent, --color-error and --color-success share their names with semantic tokens, so those three
+ * read the primitives directly (a var() of their own name would be a cycle); everything else reads the semantic layer.
+ */
+@layer astryx-theme {
+  @scope ([data-astryx-theme="neutral"]) to ([data-astryx-theme]) {
+    :scope {
+      --font-family-body: var(--font-body);
+      --font-family-heading: var(--font-display);
+
+      --color-accent: light-dark(var(--blue-700), var(--blue-300));
+      --color-error: light-dark(var(--red-700), var(--red-300));
+      --color-success: light-dark(var(--green-700), var(--green-500));
+
+      --color-accent-muted: var(--color-accent-soft);
+      --color-text-accent: light-dark(var(--blue-700), var(--blue-300));
+      --color-icon-accent: light-dark(var(--blue-700), var(--blue-300));
+      --color-on-accent: var(--color-accent-ink);
+      --color-info: light-dark(var(--blue-700), var(--blue-300));
+
+      --color-background-body: var(--color-paper);
+      --color-background-surface: var(--color-surface);
+      --color-background-card: var(--color-surface);
+      --color-background-muted: var(--color-paper-2);
+
+      --color-text-primary: var(--color-ink);
+      --color-text-secondary: var(--color-muted);
+      --color-border: var(--color-rule);
+      --color-border-emphasized: var(--color-accent-line);
+
+      /* Deadline warnings use Hanyang Orange instead of Astryx's yellow. */
+      --color-warning: var(--color-warn-mark);
+      --color-on-warning: var(--slate-0);
+      --color-warning-muted: var(--color-warn-soft);
+      --color-on-warning-muted: light-dark(var(--orange-700), var(--orange-200));
+      --color-text-warning: var(--color-warn);
+
+      --radius-container: var(--radius-card);
+      --radius-element: var(--radius-control);
+      --radius-inner: var(--radius-chip);
+    }
+  }
+
+  /* Pointer screens: body 14→15px and supporting 12→14px so Korean text reads without squinting (body copy never
+     goes below 14px). Touch screens keep Astryx's own larger 16/14 sizes. These are Astryx's internal scale variables
+     (beta 0.7). */
+  @media not ((width < 1024px) and (pointer: coarse)) {
+    @scope ([data-astryx-theme="neutral"]) to ([data-astryx-theme]) {
+      :scope {
+        --_scaled-font-size-base: min(
+          calc(var(--text-body) * var(--_dynamic-type-body, 1)),
+          var(--_scaled-font-size-lg)
+        );
+        --_scaled-font-size-sm: min(
+          calc(var(--text-caption) * var(--_dynamic-type-footnote, 1)),
+          var(--_scaled-font-size-base)
+        );
+      }
+    }
+  }
+}
+
+/*
+ * A chosen theme (html[data-theme], set by the server from the cookie and by Astryx's root Theme) reaches every
+ * element. Astryx sets "color-scheme: light dark" again on its own surfaces (Drawer, Dialog, popovers), which follows
+ * the device, not the choice: on a dark device with the light theme chosen that left the drawer dark under light-theme
+ * text. Without a choice (system) nothing is pinned and everything follows the device together.
+ * Unlayered, so it wins over every Astryx layer.
+ */
+html[data-theme="light"],
+html[data-theme="light"] *,
+html[data-theme="light"] *::before,
+html[data-theme="light"] *::after,
+html[data-theme="light"] ::backdrop {
+  color-scheme: light;
+}
+html[data-theme="dark"],
+html[data-theme="dark"] *,
+html[data-theme="dark"] *::before,
+html[data-theme="dark"] *::after,
+html[data-theme="dark"] ::backdrop {
+  color-scheme: dark;
+}

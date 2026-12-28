@@ -1,0 +1,397 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  eligibility,
+  simulate,
+  filterPostings,
+  MAX_SEARCH_QUERY_CHARS,
+  normalizeFilters,
+  recruitScopeFromText,
+  recruitScopeOf,
+  assertEvidence,
+  majorFit,
+  postedAt,
+  type Application,
+  type Posting,
+} from "../src/lib/domain";
+import { samplePostings, DEMO_NOW } from "../src/lib/sample";
+import { parseDeadline, parseStipend, sourceHash, stableHash, classificationInput } from "../src/lib/normalize";
+import { isSchoolClaims, isSchoolUser } from "../src/lib/auth-policy";
+const p = samplePostings[0],
+  ci = classificationInput(p),
+  now = new Date(DEMO_NOW);
+const application = (status: Application["status"]): Application => ({
+  id: "a",
+  postingId: p.id,
+  status,
+  updatedAt: DEMO_NOW,
+});
+describe("단일 지원과 마감 판단", () => {
+  it("진행 중인 지원이 없고 정확한 마감 전일 때 일정상 가능", () =>
+    assert.equal(eligibility(p, [], now).status, "available"));
+  it("탈락 통보만으로 다음 지원을 허용하지 않음", () =>
+    assert.equal(eligibility(p, [application("rejection_pending")], now).status, "blocked"));
+  it("HY-WEP 탈락 처리 완료 기록 후 제한 해제", () =>
+    assert.equal(eligibility(p, [application("rejected")], now).status, "available"));
+  it("발표 예정일 경과를 지원 상태 변경으로 사용하지 않음", () =>
+    assert.equal(
+      eligibility({ ...p, events: [{ label: "서류발표", raw: "2020-01-01" }] }, [application("in_progress")], now)
+        .status,
+      "blocked",
+    ));
+  it("합격은 새 지원을 막고 확인 안내", () =>
+    assert.equal(eligibility(p, [application("accepted")], now).status, "blocked"));
+  it("상태 미확인은 가능으로 판단하지 않음", () =>
+    assert.equal(eligibility(p, [application("unknown")], now).status, "unknown"));
+  it("정확한 마감 시각부터 마감", () => assert.equal(eligibility(p, [], new Date(p.deadline.at!)).status, "closed"));
+  it("마감 연장을 반영", () => {
+    const later = new Date("2026-11-16T01:00:00Z");
+    assert.equal(eligibility(p, [], later).status, "closed");
+    assert.equal(eligibility({ ...p, deadline: parseDeadline("2026-11-20 18:00") }, [], later).status, "available");
+  });
+  it("마감 시각 미기재는 당일까지 확인 필요", () =>
+    assert.equal(eligibility({ ...p, deadline: parseDeadline("2026-11-10") }, [], now).status, "unknown"));
+  it("시각 없는 과거 마감일은 마감", () =>
+    assert.equal(eligibility({ ...p, deadline: parseDeadline("2026-11-09") }, [], now).status, "closed"));
+  it("조기 마감은 미래 마감일보다 우선", () =>
+    assert.equal(eligibility({ ...p, recruitment: "closed" }, [], now).status, "closed"));
+  it("모집 상태 미확인은 가능이 아님", () =>
+    assert.equal(eligibility({ ...p, recruitment: "unknown" }, [], now).status, "unknown"));
+  it("가정 시각이 마감 전이면 조건부, 마감 후면 마감", () => {
+    assert.equal(simulate(p, "2026-11-12T12:00:00+09:00", now).label, "조건부 지원 가능");
+    const late = simulate(p, "2026-11-16T12:00:00+09:00", now);
+    assert.equal(late.status, "closed");
+    // The posting is open today, so the answer must not read as if the deadline had already passed.
+    assert.match(late.reason, /가정한 시각에는/);
+    assert.equal(simulate({ ...p, recruitment: "closed" }, "2026-11-16T12:00:00+09:00", now).label, "모집 마감");
+  });
+  it("과거·잘못된 가정 시각을 거절", () => {
+    assert.equal(simulate(p, "invalid", now).status, "unknown");
+    assert.equal(simulate(p, "2020-01-01T00:00:00Z", now).status, "unknown");
+  });
+});
+describe("원문 정규화와 비교", () => {
+  it("24:00은 다음날 00:00 한국 시간", () =>
+    assert.equal(parseDeadline("2026.11.22 24:00").at, "2026-11-22T15:00:00.000Z"));
+  it("24시와 분 없는 시각", () => {
+    assert.equal(parseDeadline("2026년 11월 22일 24시").at, "2026-11-22T15:00:00.000Z");
+    assert.equal(parseDeadline("2026-11-22 18시").precision, "minute");
+  });
+  it("중복 쿼리 파라미터(string[])를 단일 문자열 필터로 정규화", () => {
+    const normalized = normalizeFilters({
+      q: ["데이터", "마케팅"],
+      role: "개발",
+      saved: ["planner", "true"],
+      posting: ["p-1", "p-2"],
+      unknown: "x",
+    });
+    assert.deepEqual(normalized, { q: "데이터", role: "개발", saved: "planner", posting: "p-1" });
+    assert.doesNotThrow(() => filterPostings(samplePostings, normalized, []));
+  });
+  it("긴 검색어를 최대 길이로 자르고 허용되지 않은 필터 값은 무시", () => {
+    const normalized = normalizeFilters({
+      q: "가".repeat(2000),
+      role: "없는직무",
+      sort: "bogus",
+      when: "zzz",
+      saved: "invalid",
+      mine: "no",
+      others: "true",
+      stipend: "abc",
+      duration: "-3",
+      page: "abc",
+      open: "../admin",
+      posting: "x".repeat(65),
+    });
+    assert.deepEqual(normalized, { q: "가".repeat(MAX_SEARCH_QUERY_CHARS) });
+    assert.equal(normalized.q?.length, 100);
+  });
+  it("잘못된 날짜·시각을 임의 보정하지 않음", () => {
+    assert.equal(parseDeadline("2026-02-30 18:00").precision, "unknown");
+    assert.equal(parseDeadline("2026-11-10 24:30").precision, "date");
+  });
+  it("시간 없는 날짜는 시각을 만들지 않음", () => assert.equal(parseDeadline("2026-12-03").at, null));
+  it("월·시급·총액 지급 단위 보존", () => {
+    assert.deepEqual(parseStipend("월 220만원"), { raw: "월 220만원", amount: 2200000, unit: "month" });
+    assert.equal(parseStipend("시급 12,000원").unit, "hour");
+    assert.equal(parseStipend("총액 400만원").unit, "total");
+  });
+  it("범위·부대 비용·미기재는 확정 월액으로 바꾸지 않음", () => {
+    for (const raw of ["월 200~240만원", "월 220만원 이상", "월 220만원 식대 10만원 별도", ""])
+      assert.equal(parseStipend(raw).amount, null);
+  });
+  it("확인 시각만 바뀌면 내용 해시는 동일", () =>
+    assert.equal(sourceHash(p), sourceHash({ ...p, lastCheckedAt: new Date().toISOString() })));
+  it("마감 변경은 분류 입력 해시에 영향을 주지 않음", () => {
+    const changed = { ...p, deadline: parseDeadline("2026-11-30 18:00") };
+    assert.equal(stableHash(classificationInput(p)), stableHash(classificationInput(changed)));
+  });
+  it("업무 변경은 분류 입력 해시를 바꿈", () =>
+    assert.notEqual(stableHash(classificationInput(p)), stableHash(classificationInput({ ...p, tasks: "다른 업무" }))));
+  it("키 순서가 달라도 안정적인 해시", () => assert.equal(stableHash({ a: 1, b: 2 }), stableHash({ b: 2, a: 1 })));
+  it("지원금순에서 미기재를 뒤로 정렬", () =>
+    assert.equal(filterPostings(samplePostings, { sort: "stipend" }, []).at(-1)?.stipend.amount, null));
+
+  it("reads who the openings are for from the 인원 line only", () => {
+    const cases: [string, ReturnType<typeof recruitScopeFromText>][] = [
+      ["*인원 : 1명 (타대학 포함)", "others"],
+      ["-인원: 타 대학을 포함한 모집  / 2", "others"],
+      ["*인원:  타 대학 포함한 인원 / 1명", "others"],
+      ["인원: 1명( 타 대학 포함) ", "others"],
+      ["*인원 : 2명 (한양대 대상)", "hanyang"],
+      ["-인원 : 한양대학교 대상/  7명", "hanyang"],
+      ["-인원 : 한양대학생 만 모집   /2명", "hanyang"],
+      ["-인원 : 한양대학교 학생 만 모집 / 3명", "hanyang"],
+      ["*인원: 1명", null],
+      ["[19-24주] 타 대학 방문 행사 준비\n*인원: 1명", null],
+      ["", null],
+    ];
+    for (const [text, scope] of cases) assert.equal(recruitScopeFromText(text), scope, text);
+  });
+
+  it("filters by recruit scope and keeps the value on the list copy", () => {
+    const make = (id: string, qualifications: string): Posting => ({ ...samplePostings[0], id, qualifications });
+    const rows = [make("hy", "*인원 : 1명 (한양대 대상)"), make("all", "*인원 : 1명 (타대학 포함)"), make("none", "")];
+    const ids = (scope: string) => filterPostings(rows, { scope }, []).map(p => p.id);
+    assert.deepEqual(ids("hanyang"), ["hy"]);
+    assert.deepEqual(ids("others"), ["all"]);
+    assert.equal(normalizeFilters({ scope: "nowhere" }).scope, undefined);
+    const listCopy = { ...rows[1], qualifications: "", bodyOmitted: true as const, recruitScope: "others" as const };
+    assert.equal(recruitScopeOf(listCopy), "others");
+    assert.deepEqual(filterPostings([listCopy], { scope: "others" }, []).length, 1);
+  });
+
+  it("sorts by competition and applicants both ways, leaving postings without numbers last", () => {
+    const make = (id: string, applicants: number | null, headcount: number | null): Posting => ({
+      ...samplePostings[0],
+      id,
+      applicants,
+      headcount,
+      firstSeenAt: "2026-11-01T00:00:00.000Z",
+    });
+    const rows = [make("a", 6, 2), make("b", 2, 1), make("c", 9, 1), make("none", null, 3), make("zero-hc", 5, 0)];
+    const order = (sort: string) => filterPostings(rows, { sort }, []).map(p => p.id);
+    assert.deepEqual(order("competition-high"), ["c", "a", "b", "none", "zero-hc"]);
+    assert.deepEqual(order("competition-low"), ["b", "a", "c", "none", "zero-hc"]);
+    assert.deepEqual(order("applicants-high"), ["c", "a", "zero-hc", "b", "none"]);
+    assert.deepEqual(order("applicants-low"), ["b", "zero-hc", "a", "c", "none"]);
+    assert.equal(normalizeFilters({ sort: "competition-low" }).sort, "competition-low");
+  });
+  it("기업별 여러 부서를 검색하고 관심 필터 적용", () => {
+    assert.equal(filterPostings(samplePostings, { q: "A사" }, []).length, 2);
+    assert.equal(filterPostings(samplePostings, { saved: "true" }, [p.id]).length, 1);
+  });
+  it("검색어의 단어는 순서와 자리에 상관없이 모두 들어 있으면 찾음", () => {
+    const posting = {
+      ...p,
+      company: "가상 CNS",
+      title: "백엔드 개발 인턴",
+      department: "플랫폼팀",
+      tasks: "주문 API를 Python으로 만듭니다.",
+      qualifications: "",
+      attachment: undefined,
+    };
+    const found = (q: string) => filterPostings([posting], { q }, []).length === 1;
+    for (const q of [
+      "백엔드 인턴",
+      "플랫폼팀 백엔드",
+      "가상cns 개발",
+      "cns  python",
+      " 개발\t인턴 ",
+      "개발".normalize("NFD"),
+    ])
+      assert.ok(found(q), q);
+    for (const q of ["백엔드 디자인", "인턴 마케팅", "드개발"]) assert.ok(!found(q), q);
+    assert.ok(found("   "));
+    assert.ok(
+      filterPostings([{ ...posting, title: "백엔드 개발".normalize("NFD") }], { q: "백엔드" }, []).length === 1,
+      "원문이 분해형",
+    );
+  });
+  it("월 지원금 필터는 시간당·미기재 제외", () =>
+    assert.ok(
+      filterPostings(samplePostings, { stipend: "2400000" }, []).every(
+        p => p.stipend.unit === "month" && p.stipend.amount! >= 2400000,
+      ),
+    ));
+  it("원문에 없는 근거를 거절", () =>
+    assert.throws(() =>
+      assertEvidence(ci, { ...p.classification!, evidence: [{ field: "tasks", quote: "존재하지 않는 업무" }] }),
+    ));
+  it("원문과 띄어쓰기만 다른 근거는 인정", () => {
+    const input = { ...ci, tasks: "결과 비교 /분석 및\n최종 보고서 작성" };
+    const quote = "결과 비교/분석 및 최종 보고서 작성";
+    assert.ok(assertEvidence(input, { ...p.classification!, evidence: [{ field: "tasks", quote }] }));
+  });
+  it("첨부 파일 글자를 근거로 인용할 수 있고, 첨부가 없으면 거절", () => {
+    const evidence = [{ field: "attachment" as const, quote: "가상 전시 안내문 번역" }];
+    const input = { ...ci, attachment: "1. 가상 전시 안내문 번역 및 배치도 정리 보조" };
+    assert.ok(assertEvidence(input, { ...p.classification!, evidence }));
+    assert.throws(() => assertEvidence(ci, { ...p.classification!, evidence }));
+  });
+  it("다른 필드에 있는 근거는 인정하고 필드를 바로잡음", () => {
+    const input = { ...ci, qualifications: "기업 고객 영업 업무를 주로 합니다." };
+    const checked = assertEvidence(input, {
+      ...p.classification!,
+      evidence: [{ field: "tasks", quote: "기업 고객 영업 업무를 주로 합니다." }],
+    });
+    assert.deepEqual(checked.evidence, [{ field: "qualifications", quote: "기업 고객 영업 업무를 주로 합니다." }]);
+  });
+  it("공백뿐이거나 너무 짧은 근거는 거절", () =>
+    assert.throws(() => assertEvidence(ci, { ...p.classification!, evidence: [{ field: "tasks", quote: "  ·  " }] })));
+  it("주 직군과 보조 직군 중복 거절", () =>
+    assert.throws(() => assertEvidence(ci, { ...p.classification!, secondaryRoles: [p.classification!.primaryRole] })));
+});
+describe("학교 계정 정책", () => {
+  const user = {
+    email: "student@hanyang.ac.kr",
+    email_confirmed_at: "2026-11-10",
+    identities: [{ provider: "google", identity_data: { email: "student@hanyang.ac.kr", email_verified: true } }],
+  };
+  it("확인된 학교 Google 계정 허용", () => assert.equal(isSchoolUser(user), true));
+  it("다른 도메인 거절", () => assert.equal(isSchoolUser({ ...user, email: "student@gmail.com" }), false));
+  it("토큰 claims: 학교 메일 + Google 로그인만 허용", () => {
+    const claims = {
+      sub: "u1",
+      email: "student@hanyang.ac.kr",
+      app_metadata: { provider: "google", providers: ["google"] },
+    };
+    assert.equal(isSchoolClaims(claims), true);
+    assert.equal(isSchoolClaims({ ...claims, email: "student@gmail.com" }), false);
+    assert.equal(isSchoolClaims({ ...claims, app_metadata: { provider: "email", providers: ["email"] } }), false);
+    assert.equal(isSchoolClaims({ ...claims, is_anonymous: true }), false);
+    assert.equal(isSchoolClaims({ ...claims, sub: undefined }), false);
+    assert.equal(isSchoolClaims(null), false);
+  });
+  it("확인되지 않은 이메일 거절", () => assert.equal(isSchoolUser({ ...user, email_confirmed_at: undefined }), false));
+  it("사용자 메타데이터만으로 학교 인증 통과 불가", () =>
+    assert.equal(isSchoolUser({ ...user, identities: [] }), false));
+  it("유사 도메인·Google identity 불일치 거절", () => {
+    assert.equal(isSchoolUser({ ...user, email: "a@hanyang.ac.kr.attacker.com" }), false);
+    assert.equal(isSchoolUser({ ...user, email: "other@hanyang.ac.kr" }), false);
+  });
+});
+
+describe("majorFit", () => {
+  const base = samplePostings[0];
+  const withMajors = (majors: NonNullable<NonNullable<typeof base.classification>["majors"]>) => ({
+    ...base,
+    classification: { ...base.classification!, majors },
+  });
+  it("지정 전공에 있으면 지원 대상, 없으면 다른 전공 대상", () => {
+    const p = withMajors({ requirement: "listed", required: ["경영학부"], preferred: [], related: ["산업공학과"] });
+    assert.equal(majorFit(p, "경영학부"), "required");
+    assert.equal(majorFit(p, "산업공학과"), "other");
+  });
+  it("같은 분야 전공만 지정된 공고는 비슷한 전공 대상(내 전공 관련에 포함)", () => {
+    const p = withMajors({ requirement: "listed", required: ["컴퓨터소프트웨어학부"], preferred: [], related: [] });
+    assert.equal(majorFit(p, "정보공학전공"), "adjacent");
+    assert.equal(majorFit(p, "국어국문학과"), "other");
+    const open = { ...p, recruitment: "open" as const, deadline: { ...p.deadline, at: null, date: null } };
+    assert.equal(filterPostings([open], { mine: "true" }, [], "정보공학전공").length, 1);
+    assert.equal(filterPostings([open], {}, [], "국어국문학과").length, 1);
+    assert.equal(filterPostings([open], { others: "hide" }, [], "국어국문학과").length, 0);
+  });
+  it("전공무관 공고는 우대, 관련 업무 순으로 알려줌", () => {
+    const p = withMajors({ requirement: "any", required: [], preferred: ["경영학부"], related: ["산업공학과"] });
+    assert.equal(majorFit(p, "경영학부"), "preferred");
+    assert.equal(majorFit(p, "산업공학과"), "related");
+    assert.equal(majorFit(p, "철학과"), "none");
+  });
+  it("다른 전공만 뽑는 공고도 기본으로 보여 주고, 숨기기를 고르면 뺌", () => {
+    const open = { ...base, recruitment: "open" as const, deadline: { ...base.deadline, at: null, date: null } };
+    const listed = {
+      ...open,
+      id: "listed",
+      classification: {
+        ...base.classification!,
+        majors: { requirement: "listed" as const, required: ["경영학부" as const], preferred: [], related: [] },
+      },
+    };
+    const any = {
+      ...open,
+      id: "any",
+      classification: {
+        ...base.classification!,
+        majors: { requirement: "any" as const, required: [], preferred: [], related: [] },
+      },
+    };
+    const ids = (filters = {}, major: "철학과" | "경영학부" | null = "철학과") =>
+      filterPostings([listed, any], filters, [], major).map(p => p.id);
+    // Shown by default: a listed major is what the company asks for, and other majors often apply anyway.
+    assert.deepEqual(ids().sort(), ["any", "listed"]);
+    assert.deepEqual(ids({ others: "hide" }), ["any"]);
+    assert.deepEqual(ids({ others: "hide" }, "경영학부").sort(), ["any", "listed"]);
+    assert.deepEqual(ids({}, null).sort(), ["any", "listed"]);
+  });
+  it("원문 변경으로 분류가 오래된 공고는 재분류 전까지 숨기지 않고 원문 확인 필요로 표시", () => {
+    const open = { ...base, recruitment: "open" as const, deadline: { ...base.deadline, at: null, date: null } };
+    const stale = {
+      ...open,
+      id: "stale-listed",
+      classificationStale: true,
+      classification: {
+        ...base.classification!,
+        majors: { requirement: "listed" as const, required: ["경영학부" as const], preferred: [], related: [] },
+      },
+    };
+    assert.equal(majorFit(stale, "철학과"), "stale");
+    assert.equal(majorFit(stale, "경영학부"), "stale");
+    // Student whose major was newly added to the source still sees the posting in the default list until re-classified.
+    assert.deepEqual(
+      filterPostings([stale], {}, [], "철학과").map(p => p.id),
+      ["stale-listed"],
+    );
+    assert.deepEqual(
+      filterPostings([stale], { others: "hide" }, [], "철학과").map(p => p.id),
+      ["stale-listed"],
+    );
+    // A classification waiting for a person's review may be wrong about the majors, so it hides nothing either.
+    const unsure = {
+      ...stale,
+      classificationStale: false,
+      classification: { ...stale.classification, needsReview: true },
+    };
+    assert.equal(filterPostings([unsure], { others: "hide" }, [], "철학과").length, 1);
+    // Once re-classified (no longer stale), the hide option applies again.
+    assert.deepEqual(
+      filterPostings([{ ...stale, classificationStale: false }], { others: "hide" }, [], "철학과").map(p => p.id),
+      [],
+    );
+  });
+  it("전공을 고르지 않았거나 전공 정보가 없으면 표시하지 않음", () => {
+    assert.equal(majorFit(base, null), "none");
+    assert.equal(
+      majorFit({ ...base, classification: { ...base.classification!, majors: undefined } }, "경영학부"),
+      "none",
+    );
+  });
+});
+describe("전공 분야", () => {
+  it("모든 분야의 학과는 서울캠퍼스 학과 목록에 있음", async () => {
+    const { MAJOR_FIELDS, isMajor, neighborMajors } = await import("../src/lib/majors");
+    for (const f of MAJOR_FIELDS) for (const m of f.majors) assert.ok(isMajor(m), m);
+    assert.deepEqual(
+      neighborMajors("정보공학전공").sort(),
+      ["데이터사이언스학부", "정보시스템학과", "컴퓨터소프트웨어학부"].sort(),
+    );
+    assert.deepEqual(neighborMajors("철학과"), []);
+    // 경영공학전공 bridges both fields; 산업공학과 does not reach 경영·경제·금융.
+    assert.ok(neighborMajors("경영공학전공").includes("경영학부"));
+    assert.ok(neighborMajors("경영공학전공").includes("산업공학과"));
+    assert.ok(!neighborMajors("산업공학과").includes("경영학부"));
+  });
+});
+
+describe("postedAt", () => {
+  const base = samplePostings[0];
+  it("초기 일괄 수집(11/10)에 처음 본 공고는 등록 시각을 비운다", () => {
+    assert.equal(postedAt({ ...base, firstSeenAt: "2026-11-10T17:11:17+09:00" }), null);
+  });
+  it("그 뒤에 처음 본 공고는 처음 본 시각을 등록 시각으로 쓴다", () => {
+    assert.equal(postedAt({ ...base, firstSeenAt: "2026-11-11T09:00:48+09:00" }), "2026-11-11T09:00:48+09:00");
+  });
+  it("시각이 깨져 있으면 비운다", () => {
+    assert.equal(postedAt({ ...base, firstSeenAt: "invalid" }), null);
+  });
+});
